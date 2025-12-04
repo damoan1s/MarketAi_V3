@@ -1,0 +1,427 @@
+# LAYER 1 – DATA & SYNC ENGINE: CONCEPTUAL BLUEPRINT
+
+## PHASE A — CONCEPTUAL BLUEPRINT
+
+---
+
+### 1. ARCHITECTURE
+
+#### Component Diagram Description
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        LAYER 1 ARCHITECTURE                      │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                   │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐          │
+│  │   Rithmic    │  │  Dukascopy   │  │  Exness MT5  │          │
+│  │   (Futures)  │  │ (Spot Clean) │  │(Spot Manip.) │          │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘          │
+│         │                  │                  │                   │
+│         ▼                  ▼                  ▼                   │
+│  ┌──────────────────────────────────────────────────┐           │
+│  │         FEED CONNECTORS (Interface Layer)         │           │
+│  │  - Connection pooling & heartbeat monitoring      │           │
+│  │  - Protocol adapters (FIX, WebSocket, REST)       │           │
+│  │  - Raw tick buffering (circular buffer)           │           │
+│  └───────────────────────┬──────────────────────────┘           │
+│                          │                                        │
+│                          ▼                                        │
+│  ┌──────────────────────────────────────────────────┐           │
+│  │          TIME SYNCHRONIZATION ENGINE              │           │
+│  │  - NTP sync daemon (offset monitoring)            │           │
+│  │  - Cross-feed timestamp alignment                 │           │
+│  │  - Drift compensation (sliding window)            │           │
+│  └───────────────────────┬──────────────────────────┘           │
+│                          │                                        │
+│                          ▼                                        │
+│  ┌──────────────────────────────────────────────────┐           │
+│  │            NORMALIZER & AGGREGATOR                │           │
+│  │  - Tick deduplication & ordering                  │           │
+│  │  - OHLCV candle construction (1min base)          │           │
+│  │  - Gap detection & interpolation                  │           │
+│  └───────────────────────┬──────────────────────────┘           │
+│                          │                                        │
+│            ┌─────────────┴─────────────┐                         │
+│            ▼                           ▼                         │
+│  ┌─────────────────┐        ┌─────────────────┐                │
+│  │  DIVERGENCE     │        │   STORAGE       │                │
+│  │  DETECTOR       │        │   ENGINE        │                │
+│  │  - Wick scoring │        │  - Tick DB      │                │
+│  │  - Spread       │        │  - Candle DB    │                │
+│  │  - Latency      │        │  - Sync Logs    │                │
+│  └────────┬────────┘        └────────┬────────┘                │
+│           │                          │                           │
+│           ▼                          ▼                           │
+│  ┌──────────────────────────────────────────────────┐           │
+│  │         MONITORING & ALERTING SYSTEM              │           │
+│  │  - Metrics export (Prometheus/StatsD)             │           │
+│  │  - Health checks & watchdog timers                │           │
+│  │  - Alert triggers (feed disconnect, lag spike)    │           │
+│  └──────────────────────────────────────────────────┘           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### Data Flow Description
+
+**Stage 1: Ingestion**
+- Each feed connector establishes connection via native protocol
+- Raw ticks arrive with fields: `{symbol, bid, ask, timestamp_exchange, timestamp_arrival}`
+- Immediate write to circular buffer (100k tick capacity per feed)
+- Heartbeat packets sent every 5 seconds to detect stale connections
+
+**Stage 2: Time Alignment**
+- Each tick passes through TimeSync engine
+- `timestamp_exchange` is preserved as-is
+- `timestamp_normalized` computed: `timestamp_arrival + feed_offset - system_drift`
+- Feed offset calibrated every 60 seconds against reference NTP server
+- Ticks tagged with `sync_quality` flag (0-255, higher=better)
+
+**Stage 3: Normalization**
+- Ticks routed to symbol-specific Normalizer instances
+- Deduplication by `(symbol, timestamp, bid, ask)` tuple within 100ms window
+- Out-of-order ticks (timestamp < last_seen - 5s) logged and dropped
+- Candle aggregation triggered every 1 minute (on the minute boundary)
+- Partial candles flushed with `incomplete=true` flag
+
+**Stage 4: Persistence**
+- **Hot Path (Ticks)**: Append to memory-mapped file, flush every 10 seconds
+- **Warm Path (Candles)**: Batch write every 1 minute to Parquet partition
+- **Sync Metadata**: Real-time write to SQLite for offset tracking
+- Atomic commit with write-ahead log for crash recovery
+
+**Stage 5: Divergence Detection**
+- Triggered after each 1-minute candle completion
+- Fetches aligned candles from all 3 feeds for same `(symbol, timestamp_minute)`
+- Computes divergence metrics (see Section 4)
+- Emits flags: `{wick_divergence, spread_anomaly, latency_displacement}`
+- Results written to dedicated `divergence_events` table
+
+#### Fault Tolerance Strategy
+
+**Reconnection Policy (Exponential Backoff with Jitter)**
+- Initial retry: 1 second
+- Max retry interval: 60 seconds
+- Formula: `delay = min(60, 2^attempt + random(0, 5))`
+- Circuit breaker: after 10 consecutive failures, alert and halt connector
+
+**Data Buffering for Outages**
+- **Primary Buffer**: In-memory circular buffer (100k ticks per feed)
+- **Overflow Handling**: When buffer >80% full, write to disk spillover file
+- **Recovery**: On reconnect, request backfill from feed (if API supports)
+- **Gap Marking**: If backfill unavailable, write gap markers to DB
+
+**Loss Handling**
+- **Tick Loss Detection**: Monitor sequence numbers (if provided by feed)
+- **Acceptable Loss**: <0.1% tick loss per hour considered normal
+- **Alert Threshold**: >1% loss triggers immediate notification
+- **Reconstruction**: Use spot_clean as baseline to estimate missing futures ticks during gaps
+
+---
+
+### 2. TIMESTAMP SYNCHRONIZATION
+
+#### Unification Method
+
+**Primary Strategy: Hybrid Timestamp Model**
+- Store BOTH `timestamp_exchange` (from market) and `timestamp_arrival` (system clock)
+- Canonical time: `timestamp_normalized = timestamp_arrival + offset_correction`
+- All analysis uses `timestamp_normalized` for alignment
+- Keep `timestamp_exchange` for forensic analysis and feed quality assessment
+
+**NTP Synchronization**
+- Run NTP daemon on collection server with stratum 2 pool servers
+- Target accuracy: ±10ms from UTC
+- Log NTP offset every 60 seconds to sync_metadata table
+- Alert if system drift exceeds ±50ms
+
+**Offset Computation Between Feeds**
+- Each feed has inherent latency: `feed_latency = timestamp_arrival - timestamp_exchange`
+- Measure median latency over 1-hour rolling window
+- Compute pairwise offset: `offset(A→B) = median_latency_B - median_latency_A`
+- Apply offset when comparing cross-feed data
+
+#### Algorithm: Sliding-Window Offset Correction
+
+**Purpose**: Continuously estimate and correct for systematic timing differences between feeds
+
+**Inputs**:
+- Feed A ticks: `{(t_a1, price_a1), (t_a2, price_a2), ...}`
+- Feed B ticks: `{(t_b1, price_b1), (t_b2, price_b2), ...}`
+- Window size: `W = 3600` seconds (1 hour)
+- Update interval: `U = 60` seconds
+
+**Steps**:
+1. **Collect matching events**: Find tick pairs where `|price_a - price_b| < 0.0001` (same price level)
+2. **Compute raw offsets**: For each pair `(i, j)`, calculate `raw_offset_ij = t_b[j] - t_a[i]`
+3. **Filter outliers**: Remove offsets beyond `[p5, p95]` percentile range
+4. **Compute median offset**: `offset_estimate = median(filtered_offsets)`
+5. **Update feed offset**: `feed_B.offset = alpha * offset_estimate + (1-alpha) * feed_B.offset_prev` where `alpha=0.2` (EMA smoothing)
+6. **Apply correction**: For new tick at `t_b`, use `t_b_normalized = t_b - feed_B.offset`
+
+**Pseudocode** (see Phase B for detailed version)
+
+#### Timestamp Precision Requirements
+
+**Storage Precision**: Milliseconds (ms)
+- Sufficient for 1-minute candle analysis
+- Microsecond precision unnecessary given NTP sync limits and feed latencies (typically 10-100ms)
+
+**Processing Precision**: Microseconds (μs) in-memory
+- Use `int64` nanoseconds since epoch internally
+- Convert to millisecond resolution only at storage boundary
+
+**Interpolation Cases**:
+- **Gap < 5 seconds**: Linear interpolation of price between last_tick and next_tick
+- **Gap > 5 seconds**: Mark as `NO_DATA`, do not interpolate (manipulation signals may exist in gaps)
+- **Candle boundary alignment**: If last tick is at 09:59:59.987, extend to 10:00:00.000 with same price
+
+---
+
+### 3. NORMALIZATION TO COMMON RESOLUTION
+
+#### Step-by-Step Tick-to-OHLCV Conversion
+
+**Step 1: Tick Collection Window**
+- Buffer all ticks arriving between `[HH:MM:00.000, HH:MM+1:00.000)`
+- Use `timestamp_normalized` for boundary determination
+- Early tick (arrives before minute boundary but timestamp is next minute): hold in next-minute buffer
+
+**Step 2: Deduplication**
+- Sort ticks by timestamp within minute window
+- Remove exact duplicates: same `(symbol, timestamp_ms, bid, ask)`
+- Keep first occurrence if multiple ticks at same millisecond
+
+**Step 3: Out-of-Order Handling**
+- If tick timestamp < (current_candle_start - 5s): DROP and log as `late_arrival`
+- If tick timestamp is for previous completed candle: DROP (cannot revise history)
+- If tick timestamp is for current candle: INSERT in correct chronological position
+
+**Step 4: OHLCV Construction**
+- **Open**: Mid-price of first tick `(bid+ask)/2` at or after minute boundary
+- **High**: `max(mid_prices)` across all ticks in window
+- **Low**: `min(mid_prices)` across all ticks in window
+- **Close**: Mid-price of last tick before next minute boundary
+- **Volume**: If available from feed, sum; else mark as `NULL`
+
+**Step 5: Gap Detection**
+- If zero ticks in minute window: create candle with `status=GAP`, all OHLC values set to previous close
+- If <5 ticks in minute: mark candle with `low_liquidity=true` flag
+- Store tick count per candle: `num_ticks`
+
+**Step 6: Duplicate Tick Handling**
+- Calculate tick density: `ticks_per_second = num_ticks / 60`
+- If density > 100 ticks/sec: potential replay attack or feed malfunction, flag for review
+- If same exact price repeated >90% of minute: potential stuck feed, mark `stuck_price=true`
+
+#### Aggregation Strategy
+
+**Streaming Aggregation (Preferred)**
+- Maintain rolling state machine per symbol
+- Update OHLCV incrementally as ticks arrive
+- Emit completed candle at `HH:MM+1:00.000 + flush_delay`
+- Flush delay = 2 seconds (allow late stragglers)
+
+**Batch Aggregation (Fallback)**
+- If system load exceeds threshold, switch to batch mode
+- Collect 5 minutes of ticks, process in batch
+- Trade latency for throughput (acceptable for historical replay)
+
+**Commit Frequency**
+- **Tick Storage**: Flush every 10 seconds OR when buffer reaches 50k ticks
+- **Candle Storage**: Write batch of 60 candles (1 hour) every hour + current incomplete candle every minute
+- **Sync Logs**: Real-time write (cannot afford data loss for offset tracking)
+
+---
+
+### 4. DIVERGENCE DETECTION DESIGN
+
+#### Divergence Type A: Wick Divergence
+
+**Definition**: Abnormal high/low wick extension on manipulated feed compared to futures and clean spot
+
+**Detection Logic**:
+1. Align 1-minute candles from all 3 feeds: `C_futures`, `C_spot_clean`, `C_spot_manip`
+2. Calculate wick lengths:
+   - Upper wick: `wick_upper = high - max(open, close)`
+   - Lower wick: `wick_lower = min(open, close) - low`
+3. Compute reference wicks (average of futures and clean):
+   - `ref_wick_upper = (C_futures.wick_upper + C_spot_clean.wick_upper) / 2`
+   - `ref_wick_lower = (C_futures.wick_lower + C_spot_clean.wick_lower) / 2`
+4. Calculate excess wick on manipulated feed:
+   - `excess_upper = max(0, C_spot_manip.wick_upper - ref_wick_upper * threshold_mult)`
+   - `excess_lower = max(0, C_spot_manip.wick_lower - ref_wick_lower * threshold_mult)`
+5. Emit flag: `wick_divergence = true` if `excess_upper > body_size * 0.3` OR `excess_lower > body_size * 0.3`
+
+**Thresholds**:
+- `threshold_mult = 2.0` (manipulated wick must be 2x reference to trigger)
+- `body_size = |close - open|`
+- Minimum body size filter: `body_size > 0.0001` (1 pip for FX)
+
+**Boolean Flag Output**: `{has_wick_divergence: bool, excess_upper_pips: float, excess_lower_pips: float}`
+
+#### Divergence Type B: Spread Anomaly
+
+**Definition**: Manipulated feed shows abnormally wide bid-ask spread compared to historical baseline
+
+**Detection Logic**:
+1. Calculate instantaneous spread per tick: `spread = ask - bid`
+2. Maintain rolling 24-hour histogram of spreads for each symbol
+3. Compute reference spread: `ref_spread = percentile_50(spreads_24h)`
+4. For each 1-minute candle, calculate:
+   - `avg_spread_candle = mean(spreads_in_minute)`
+   - `max_spread_candle = max(spreads_in_minute)`
+5. Emit flag if: `max_spread_candle > ref_spread * 5` OR `avg_spread_candle > ref_spread * 3`
+
+**Thresholds**:
+- Momentary spike multiplier: `5x`
+- Sustained wide spread multiplier: `3x`
+- Minimum reference spread: `0.0001` (prevent division by zero for tight spreads)
+
+**Boolean Flag Output**: `{has_spread_anomaly: bool, max_spread_ratio: float, avg_spread_ratio: float}`
+
+#### Divergence Type C: Latency Displacement
+
+**Definition**: Manipulated feed consistently lags or leads clean feeds, indicating possible quote stuffing or delay injection
+
+**Detection Logic**:
+1. Cross-correlate price movements between manipulated and clean feeds
+2. For each 1-minute window, find time lag that maximizes correlation:
+   - Sample prices at 1-second intervals: `P_clean[0..59]`, `P_manip[0..59]`
+   - Calculate correlation for lags `-5s to +5s`: `corr(lag) = correlation(P_clean, P_manip.shift(lag))`
+   - Optimal lag: `lag_optimal = argmax(corr(lag))`
+3. Track rolling median of `lag_optimal` over 1 hour: `lag_baseline`
+4. Emit flag if: `|lag_optimal - lag_baseline| > 500ms` (sudden lag shift)
+
+**Thresholds**:
+- Significant lag threshold: `500ms`
+- Baseline window: `60 minutes`
+- Minimum correlation: `0.7` (only flag if feeds are generally correlated)
+
+**Boolean Flag Output**: `{has_latency_displacement: bool, lag_ms: int, lag_shift_ms: int}`
+
+---
+
+### 5. MATHEMATICAL FORMULAS
+
+#### Formula 1: Wick Divergence Score (per candle)
+
+**Purpose**: Quantify severity of wick manipulation
+
+**Variables**:
+- `H` = high price
+- `L` = low price
+- `O` = open price
+- `C` = close price
+- Subscripts: `f` (futures), `c` (clean), `m` (manipulated)
+
+**Computation**:
+
+```
+body_m = |C_m - O_m|
+wick_upper_m = H_m - max(O_m, C_m)
+wick_lower_m = min(O_m, C_m) - L_m
+
+wick_upper_ref = (wick_upper_f + wick_upper_c) / 2
+wick_lower_ref = (wick_lower_f + wick_lower_c) / 2
+
+excess_upper = max(0, wick_upper_m - 2.0 * wick_upper_ref)
+excess_lower = max(0, wick_lower_m - 2.0 * wick_lower_ref)
+
+wick_diff_score = (excess_upper + excess_lower) / max(body_m, 0.0001)
+```
+
+**Interpretation**:
+- `wick_diff_score = 0`: No excess wick
+- `wick_diff_score = 0.5`: Excess wick is 50% of candle body (moderate)
+- `wick_diff_score > 1.0`: Excess wick exceeds body size (severe manipulation)
+
+**Threshold for Alert**: `wick_diff_score > 0.5`
+
+#### Formula 2: Spread Anomaly Score
+
+**Purpose**: Detect abnormal widening of bid-ask spread
+
+**Variables**:
+- `S(t)` = spread at time `t` = `ask(t) - bid(t)`
+- `S_hist` = array of spreads from past 24 hours
+- `S_median` = `percentile_50(S_hist)`
+- `S_p95` = `percentile_95(S_hist)`
+
+**Computation (per 1-minute candle)**:
+
+```
+S_avg_candle = mean(S(t) for t in candle_window)
+S_max_candle = max(S(t) for t in candle_window)
+
+spread_anomaly_score = log(1 + S_max_candle / max(S_median, 0.00001))
+```
+
+**Interpretation**:
+- `spread_anomaly_score < 1.0`: Normal spread (< 2.7x median)
+- `spread_anomaly_score = 1.6`: Spread is ~5x median (alert threshold)
+- `spread_anomaly_score > 2.0`: Spread is >7x median (severe)
+
+**Alternative Metric (Z-score)**:
+
+```
+mu_spread = mean(S_hist)
+sigma_spread = std(S_hist)
+
+spread_z_score = (S_max_candle - mu_spread) / max(sigma_spread, 0.00001)
+```
+
+**Threshold for Alert**: `spread_anomaly_score > 1.6` OR `spread_z_score > 3.0`
+
+#### Formula 3: Latency Score
+
+**Purpose**: Measure timing displacement between feeds
+
+**Variables**:
+- `P_clean(t)` = price series from clean feed (1-second sampling)
+- `P_manip(t)` = price series from manipulated feed
+- `lag` = time offset in milliseconds
+
+**Computation**:
+
+```
+For lag in [-5000ms, +5000ms] with 100ms steps:
+    correlation(lag) = pearson_correlation(P_clean[0:59], P_manip.shift(lag)[0:59])
+
+lag_optimal = argmax(correlation(lag))
+lag_baseline = median(lag_optimal[t-60min : t])
+
+lag_shift = |lag_optimal - lag_baseline|
+
+latency_score = min(10, lag_shift / 50)
+```
+
+**Interpretation**:
+- `latency_score = 0`: No abnormal lag shift
+- `latency_score = 5`: Lag shifted by 250ms (moderate)
+- `latency_score = 10`: Lag shifted by 500ms+ (severe, capped at 10)
+
+**Normalization**: Score capped at 10 for uniformity with other metrics
+
+**Threshold for Alert**: `latency_score > 3.0` (corresponding to 150ms shift)
+
+**Parameter Suggestions**:
+- **Window size for correlation**: 60 seconds (sufficient for pattern detection)
+- **Percentile for baseline**: 50th (median, robust to outliers)
+- **Lag resolution**: 100ms (balance between precision and computation)
+
+---
+
+## SUMMARY OF PHASE A
+
+This conceptual blueprint provides:
+
+1. ✅ **Architecture**: Component diagram with data flow, persistence strategy, and fault tolerance mechanisms
+2. ✅ **Timestamp Sync**: Hybrid model (exchange + arrival time), NTP integration, sliding-window offset algorithm
+3. ✅ **Normalization**: Tick-to-OHLCV pipeline with gap handling, deduplication, and streaming aggregation
+4. ✅ **Divergence Detection**: Three detection types with clear logic, thresholds, and boolean outputs
+5. ✅ **Mathematical Formulas**: Precise equations for wick_diff_score, spread_anomaly_score, and latency_score
+
+**Next Steps**: Proceed to PHASE B for implementation guidance (interfaces, schemas, code-level design) and PHASE C for operational runbook.
+
+**Validation Checkpoint**: Review this blueprint for completeness before moving to implementation specifications. Confirm that all divergence detection logic aligns with trading strategy objectives.
